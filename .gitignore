@@ -1,8 +1,13 @@
 __pycache__/
 *.py[cod]
 .env
+.env.example
 soundscape.db
 storage/
+data/
+secrets/
 sample_assets/
 server.out.log
 server.err.log
+.venv/
+secrets/

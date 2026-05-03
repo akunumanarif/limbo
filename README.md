@@ -36,6 +36,49 @@ $env:FFPROBE_PATH="ffprobe"
 python -m uvicorn main:app --reload
 ```
 
+## YouTube Upload
+
+Auto-upload is controlled by `.env`. Put your OAuth desktop client JSON at `secrets/youtube_client_secret.json`, then generate the first token with the YouTube account that owns the channel:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+$env:YOUTUBE_CLIENT_SECRETS_FILE="./secrets/youtube_client_secret.json"
+$env:YOUTUBE_TOKEN_FILE="./secrets/youtube_token.json"
+.\.venv\Scripts\python .\scripts\youtube_auth.py
+```
+
+Then set:
+
+```env
+YOUTUBE_UPLOAD_ENABLED=true
+YOUTUBE_UPLOAD_PRIVACY_STATUS=private
+```
+
+Render jobs remain completed even if upload fails. Failed uploads are retried every 15 minutes by default. Generated output files are cleaned after 60 minutes by default.
+
+## Docker/VPS
+
+The production compose file binds the app to localhost port `8001`; nginx should proxy the public domain to that port.
+
+```bash
+cp .env.example .env
+mkdir -p data storage secrets
+docker compose up -d --build
+```
+
+On a fresh Ubuntu VPS, copy the project to the server, place your YouTube client secret in `secrets/`, then run:
+
+```bash
+bash deploy_vps.sh
+```
+
+For HTTPS after DNS points to the VPS:
+
+```bash
+ENABLE_SSL=1 LETSENCRYPT_EMAIL=you@example.com bash deploy_vps.sh
+```
+
 ## MVP Workflow
 
 1. Create a project from the Projects dashboard.

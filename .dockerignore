@@ -1,0 +1,11 @@
+.git
+.idea
+__pycache__
+*.pyc
+.env
+soundscape.db
+server.out.log
+server.err.log
+storage
+data
+secrets

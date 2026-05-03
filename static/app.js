@@ -299,7 +299,7 @@ const drawEditorTab = async () => {
         <div id="job-panel">${job ? jobHtml(job) : `<div class="empty">No render job yet.</div>`}</div>
       </section>
     `;
-    if (job && !["completed", "failed", "cancelled"].includes(job.status)) startPolling(job.id);
+    if (job && (!["completed", "failed", "cancelled"].includes(job.status) || job.youtube_upload_status === "uploading")) startPolling(job.id);
   }
   if (state.tab === "quality") {
     const selected = new Set(project.quality_checklist || []);
@@ -322,6 +322,9 @@ const jobHtml = (job) => html`
     </div>
     <div class="progress" style="--value:${job.progress_percent}%"><span></span></div>
     ${job.error_message ? `<p class="meta status-failed">${escapeHtml(job.error_message)}</p>` : ""}
+    ${job.youtube_upload_status ? `<p class="meta">YouTube upload: ${escapeHtml(job.youtube_upload_status)}${job.youtube_video_id ? ` | <a href="https://www.youtube.com/watch?v=${escapeHtml(job.youtube_video_id)}" target="_blank" rel="noreferrer">Open video</a>` : ""}</p>` : ""}
+    ${job.youtube_upload_error ? `<p class="meta status-failed">${escapeHtml(job.youtube_upload_error)}</p>` : ""}
+    ${job.output_cleaned_at ? `<p class="meta">Generated output files were cleaned up after the retention window.</p>` : ""}
     <div class="row">
       ${job.output_video_path ? `<a class="btn" href="/api/render-jobs/${job.id}/download-video">Download MP4</a>` : ""}
       ${job.metadata_export_path ? `<a class="secondary" href="/api/render-jobs/${job.id}/download-metadata">Metadata</a>` : ""}
@@ -474,7 +477,7 @@ const startPolling = (jobId) => {
     const job = await api(`/api/render-jobs/${jobId}`);
     const panel = document.querySelector("#job-panel");
     if (panel) panel.innerHTML = jobHtml(job);
-    if (["completed", "failed", "cancelled"].includes(job.status)) {
+    if (["failed", "cancelled"].includes(job.status) || (job.status === "completed" && job.youtube_upload_status !== "uploading")) {
       clearInterval(state.poll);
       state.currentProject = await api(`/api/projects/${state.currentProject.id}`);
     }

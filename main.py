@@ -5,16 +5,20 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+
+load_dotenv()
 
 APP_ENV = os.getenv("APP_ENV", "local")
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./soundscape.db")
@@ -22,8 +26,18 @@ STORAGE_DIR = Path(os.getenv("STORAGE_DIR", "./storage"))
 FFMPEG_PATH = os.getenv("FFMPEG_PATH", "ffmpeg")
 FFPROBE_PATH = os.getenv("FFPROBE_PATH", "ffprobe")
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "500"))
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://127.0.0.1:8001").rstrip("/")
+YOUTUBE_UPLOAD_ENABLED = os.getenv("YOUTUBE_UPLOAD_ENABLED", "false").lower() == "true"
+YOUTUBE_CLIENT_SECRETS_FILE = os.getenv("YOUTUBE_CLIENT_SECRETS_FILE", "./secrets/youtube_client_secret.json")
+YOUTUBE_TOKEN_FILE = os.getenv("YOUTUBE_TOKEN_FILE", "./secrets/youtube_token.json")
+YOUTUBE_UPLOAD_PRIVACY_STATUS = os.getenv("YOUTUBE_UPLOAD_PRIVACY_STATUS", "private")
+YOUTUBE_UPLOAD_RETRY_INTERVAL_MINUTES = int(os.getenv("YOUTUBE_UPLOAD_RETRY_INTERVAL_MINUTES", "15"))
+OUTPUT_RETENTION_MINUTES = int(os.getenv("OUTPUT_RETENTION_MINUTES", "60"))
 SEAMLESS_LOOP_SAMPLE_RATE = 48000
 MAX_SEAMLESS_LOOP_SECONDS = 300
+YOUTUBE_UPLOAD_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+SCHEDULER_STARTED = False
+YOUTUBE_UPLOAD_LOCK = threading.Lock()
 
 ROOT = Path(__file__).parent.resolve()
 DB_PATH = Path(DATABASE_URL.replace("sqlite:///", "", 1))
@@ -49,6 +63,19 @@ JOB_STATUSES = {
 
 def now() -> str:
     return datetime.utcnow().isoformat(timespec="seconds") + "Z"
+
+
+def utcnow() -> datetime:
+    return datetime.utcnow()
+
+
+def parse_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", ""))
+    except ValueError:
+        return None
 
 
 def make_id() -> str:
@@ -227,6 +254,13 @@ def init_db() -> None:
               output_video_path TEXT,
               output_audio_path TEXT,
               metadata_export_path TEXT,
+              output_cleaned_at TEXT,
+              youtube_upload_status TEXT NOT NULL DEFAULT 'pending',
+              youtube_upload_error TEXT,
+              youtube_video_id TEXT,
+              youtube_uploaded_at TEXT,
+              youtube_retry_count INTEGER NOT NULL DEFAULT 0,
+              youtube_next_retry_at TEXT,
               started_at TEXT,
               completed_at TEXT,
               created_at TEXT NOT NULL,
@@ -238,6 +272,13 @@ def init_db() -> None:
         ensure_column(conn, "audio_layers", "loop_crossfade_seconds", "REAL NOT NULL DEFAULT 2")
         ensure_column(conn, "audio_layers", "trim_start_seconds", "REAL NOT NULL DEFAULT 0")
         ensure_column(conn, "audio_layers", "trim_end_seconds", "REAL NOT NULL DEFAULT 0")
+        ensure_column(conn, "render_jobs", "output_cleaned_at", "TEXT")
+        ensure_column(conn, "render_jobs", "youtube_upload_status", "TEXT NOT NULL DEFAULT 'pending'")
+        ensure_column(conn, "render_jobs", "youtube_upload_error", "TEXT")
+        ensure_column(conn, "render_jobs", "youtube_video_id", "TEXT")
+        ensure_column(conn, "render_jobs", "youtube_uploaded_at", "TEXT")
+        ensure_column(conn, "render_jobs", "youtube_retry_count", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(conn, "render_jobs", "youtube_next_retry_at", "TEXT")
 
 
 def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
@@ -329,6 +370,7 @@ ensure_storage()
 @app.on_event("startup")
 def startup() -> None:
     init_db()
+    start_schedulers()
 
 
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
@@ -887,6 +929,183 @@ def update_job(job_id: str, **fields: Any) -> None:
         conn.execute(f"UPDATE render_jobs SET {assignments} WHERE id = ?", [*fields.values(), job_id])
 
 
+def append_log(log_file: Path | None, message: str) -> None:
+    if not log_file:
+        return
+    with log_file.open("a", encoding="utf-8") as handle:
+        handle.write(message.rstrip() + "\n")
+
+
+def youtube_metadata(project: dict[str, Any]) -> dict[str, Any]:
+    metadata = project.get("metadata_config") or template_metadata(project, MetadataRequest())
+    title = metadata.get("selected_title") or project.get("name") or "Soundscape Ambience"
+    description = metadata.get("description") or project.get("description") or project.get("theme") or ""
+    tags = metadata.get("tags") or []
+    return {
+        "title": str(title)[:100],
+        "description": str(description)[:5000],
+        "tags": [str(tag)[:500] for tag in tags][:500],
+    }
+
+
+def youtube_service():
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    token_path = Path(YOUTUBE_TOKEN_FILE)
+    if not token_path.exists():
+        raise RuntimeError(f"YouTube token file not found: {token_path}")
+    credentials = Credentials.from_authorized_user_file(str(token_path), YOUTUBE_UPLOAD_SCOPES)
+    if credentials.expired and credentials.refresh_token:
+        credentials.refresh(Request())
+        token_path.write_text(credentials.to_json(), encoding="utf-8")
+    if not credentials.valid:
+        raise RuntimeError("YouTube OAuth token is invalid. Regenerate youtube_token.json.")
+    return build("youtube", "v3", credentials=credentials)
+
+
+def upload_video_to_youtube(project: dict[str, Any], video_path: Path, log_file: Path | None = None) -> str:
+    from googleapiclient.http import MediaFileUpload
+
+    if not YOUTUBE_UPLOAD_ENABLED:
+        raise RuntimeError("YouTube upload is disabled.")
+    if not Path(YOUTUBE_CLIENT_SECRETS_FILE).exists():
+        raise RuntimeError(f"YouTube client secret file not found: {YOUTUBE_CLIENT_SECRETS_FILE}")
+    if not video_path.exists():
+        raise RuntimeError(f"Output video is no longer available: {video_path}")
+
+    meta = youtube_metadata(project)
+    body = {
+        "snippet": {
+            "title": meta["title"],
+            "description": meta["description"],
+            "tags": meta["tags"],
+            "categoryId": "10",
+        },
+        "status": {
+            "privacyStatus": YOUTUBE_UPLOAD_PRIVACY_STATUS,
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    append_log(log_file, f"Uploading to YouTube as {YOUTUBE_UPLOAD_PRIVACY_STATUS}: {meta['title']}")
+    request = youtube_service().videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=MediaFileUpload(str(video_path), chunksize=8 * 1024 * 1024, resumable=True),
+    )
+    response = None
+    while response is None:
+        status, response = request.next_chunk()
+        if status:
+            append_log(log_file, f"YouTube upload progress: {int(status.progress() * 100)}%")
+    video_id = response.get("id")
+    if not video_id:
+        raise RuntimeError(f"YouTube upload did not return a video id: {response}")
+    append_log(log_file, f"YouTube upload completed: https://www.youtube.com/watch?v={video_id}")
+    return video_id
+
+
+def upload_render_job(job_id: str) -> None:
+    with YOUTUBE_UPLOAD_LOCK:
+        job = get_render_job(job_id)
+        if job.get("status") != "completed":
+            return
+        if job.get("youtube_upload_status") == "uploaded":
+            return
+        log_file = Path(job["log_path"]) if job.get("log_path") else None
+        if not YOUTUBE_UPLOAD_ENABLED:
+            update_job(job_id, youtube_upload_status="disabled", youtube_upload_error=None)
+            append_log(log_file, "YouTube upload skipped because YOUTUBE_UPLOAD_ENABLED=false.")
+            return
+        video_path = Path(job["output_video_path"]) if job.get("output_video_path") else None
+        if not video_path or not video_path.exists():
+            update_job(job_id, youtube_upload_status="failed", youtube_upload_error="Output video is no longer available for upload.")
+            return
+        try:
+            update_job(job_id, youtube_upload_status="uploading", youtube_upload_error=None)
+            project = get_project(job["project_id"])
+            video_id = upload_video_to_youtube(project, video_path, log_file)
+            update_job(
+                job_id,
+                youtube_upload_status="uploaded",
+                youtube_upload_error=None,
+                youtube_video_id=video_id,
+                youtube_uploaded_at=now(),
+                youtube_next_retry_at=None,
+            )
+        except Exception as exc:
+            retry_at = utcnow() + timedelta(minutes=YOUTUBE_UPLOAD_RETRY_INTERVAL_MINUTES)
+            update_job(
+                job_id,
+                youtube_upload_status="failed",
+                youtube_upload_error=str(exc),
+                youtube_retry_count=int(job.get("youtube_retry_count") or 0) + 1,
+                youtube_next_retry_at=retry_at.isoformat(timespec="seconds") + "Z",
+            )
+            append_log(log_file, f"YouTube upload failed: {exc}")
+
+
+def retry_failed_youtube_uploads() -> None:
+    due = now()
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT id FROM render_jobs
+            WHERE status = 'completed'
+              AND youtube_upload_status = 'failed'
+              AND output_video_path IS NOT NULL
+              AND output_cleaned_at IS NULL
+              AND (youtube_next_retry_at IS NULL OR youtube_next_retry_at <= ?)
+            ORDER BY updated_at ASC
+            """,
+            (due,),
+        ).fetchall()
+    for row in rows:
+        upload_render_job(row["id"])
+
+
+def cleanup_expired_outputs() -> None:
+    cutoff = utcnow() - timedelta(minutes=OUTPUT_RETENTION_MINUTES)
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM render_jobs
+            WHERE status = 'completed'
+              AND completed_at IS NOT NULL
+              AND output_cleaned_at IS NULL
+            """
+        ).fetchall()
+    for row in rows:
+        job = row_to_dict(row)
+        completed_at = parse_timestamp(job.get("completed_at"))
+        if not completed_at or completed_at > cutoff:
+            continue
+        for key in ["output_video_path", "output_audio_path", "metadata_export_path"]:
+            path_value = job.get(key)
+            if path_value:
+                Path(path_value).unlink(missing_ok=True)
+        update_job(job["id"], output_video_path=None, output_audio_path=None, metadata_export_path=None, output_cleaned_at=now())
+
+
+def scheduler_loop(interval_seconds: int, action) -> None:
+    while True:
+        time.sleep(interval_seconds)
+        try:
+            action()
+        except Exception:
+            pass
+
+
+def start_schedulers() -> None:
+    global SCHEDULER_STARTED
+    if SCHEDULER_STARTED:
+        return
+    SCHEDULER_STARTED = True
+    threading.Thread(target=scheduler_loop, args=(YOUTUBE_UPLOAD_RETRY_INTERVAL_MINUTES * 60, retry_failed_youtube_uploads), daemon=True).start()
+    threading.Thread(target=scheduler_loop, args=(60 * 60, cleanup_expired_outputs), daemon=True).start()
+
+
 def ffmpeg_filter_resolution(resolution: str) -> str:
     width, _, height = resolution.partition("x")
     if width.isdigit() and height.isdigit():
@@ -950,6 +1169,7 @@ def render_worker(job_id: str, project_id: str) -> None:
             completed_at=now(),
         )
         update_project(project_id, ProjectPatch(status="rendered"))
+        upload_render_job(job_id)
         shutil.rmtree(work_dir, ignore_errors=True)
     except Exception as exc:
         log_file.write_text(log_file.read_text(encoding="utf-8") + f"\nERROR: {exc}\n" if log_file.exists() else f"ERROR: {exc}\n", encoding="utf-8")
@@ -1003,6 +1223,8 @@ def download_video(job_id: str) -> FileResponse:
     job = get_render_job(job_id)
     if not job.get("output_video_path"):
         raise HTTPException(404, "Video is not available yet")
+    if not Path(job["output_video_path"]).exists():
+        raise HTTPException(404, "Video has expired and was cleaned up")
     return FileResponse(job["output_video_path"], media_type="video/mp4", filename=Path(job["output_video_path"]).name)
 
 
@@ -1011,6 +1233,8 @@ def download_metadata(job_id: str) -> FileResponse:
     job = get_render_job(job_id)
     if not job.get("metadata_export_path"):
         raise HTTPException(404, "Metadata is not available yet")
+    if not Path(job["metadata_export_path"]).exists():
+        raise HTTPException(404, "Metadata has expired and was cleaned up")
     return FileResponse(job["metadata_export_path"], media_type="text/plain", filename=Path(job["metadata_export_path"]).name)
 
 
