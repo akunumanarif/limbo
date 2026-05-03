@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.env
+soundscape.db
+storage/
+sample_assets/
+server.out.log
+server.err.log
