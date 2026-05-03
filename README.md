@@ -94,6 +94,10 @@ ENABLE_SSL=1 LETSENCRYPT_EMAIL=you@example.com bash deploy_vps.sh
 
 Short ambience samples can be smoothed from each audio layer. Enable loop smoothing, set overlap seconds, and trim any silence at the start or end of the file. The renderer builds a staggered loop bed so a 10-second rain sample can run through a longer video without an obvious gap at every repeat.
 
+### Sparse Event Layers
+
+Use continuous playback for beds like rain, wind, ocean, fire, or noise. Use sparse events for occasional sounds like thunder, birds, bells, or chimes. Sparse layers render the uploaded sample only a set number of times across the video with a minimum gap and optional start/end window, so short effect samples do not repeat every few seconds.
+
 ## Test Assets
 
 Generate a 20-second brown-noise WAV and a dark JPG background:

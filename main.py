@@ -1,6 +1,7 @@
 import json
 import mimetypes
 import os
+import random
 import shutil
 import sqlite3
 import subprocess
@@ -221,6 +222,11 @@ def init_db() -> None:
               loop_enabled INTEGER NOT NULL DEFAULT 1,
               fade_in_seconds REAL NOT NULL DEFAULT 2,
               fade_out_seconds REAL NOT NULL DEFAULT 5,
+              playback_mode TEXT NOT NULL DEFAULT 'continuous',
+              event_count INTEGER NOT NULL DEFAULT 3,
+              event_min_gap_seconds REAL NOT NULL DEFAULT 300,
+              event_start_after_seconds REAL NOT NULL DEFAULT 0,
+              event_end_before_seconds REAL NOT NULL DEFAULT 0,
               loop_smoothing_enabled INTEGER NOT NULL DEFAULT 1,
               loop_crossfade_seconds REAL NOT NULL DEFAULT 2,
               trim_start_seconds REAL NOT NULL DEFAULT 0,
@@ -268,6 +274,11 @@ def init_db() -> None:
             );
             """
         )
+        ensure_column(conn, "audio_layers", "playback_mode", "TEXT NOT NULL DEFAULT 'continuous'")
+        ensure_column(conn, "audio_layers", "event_count", "INTEGER NOT NULL DEFAULT 3")
+        ensure_column(conn, "audio_layers", "event_min_gap_seconds", "REAL NOT NULL DEFAULT 300")
+        ensure_column(conn, "audio_layers", "event_start_after_seconds", "REAL NOT NULL DEFAULT 0")
+        ensure_column(conn, "audio_layers", "event_end_before_seconds", "REAL NOT NULL DEFAULT 0")
         ensure_column(conn, "audio_layers", "loop_smoothing_enabled", "INTEGER NOT NULL DEFAULT 1")
         ensure_column(conn, "audio_layers", "loop_crossfade_seconds", "REAL NOT NULL DEFAULT 2")
         ensure_column(conn, "audio_layers", "trim_start_seconds", "REAL NOT NULL DEFAULT 0")
@@ -320,6 +331,11 @@ class AudioLayerCreate(BaseModel):
     loop_enabled: bool = True
     fade_in_seconds: float = 2
     fade_out_seconds: float = 5
+    playback_mode: str = "continuous"
+    event_count: int = Field(default=3, ge=0, le=100)
+    event_min_gap_seconds: float = Field(default=300, ge=0, le=28800)
+    event_start_after_seconds: float = Field(default=0, ge=0, le=28800)
+    event_end_before_seconds: float = Field(default=0, ge=0, le=28800)
     loop_smoothing_enabled: bool = True
     loop_crossfade_seconds: float = Field(default=2, ge=0, le=30)
     trim_start_seconds: float = Field(default=0, ge=0, le=300)
@@ -527,10 +543,11 @@ def duplicate_project(project_id: str) -> dict[str, Any]:
                 """
                 INSERT INTO audio_layers
                 (id, project_id, asset_id, layer_type, name, volume_db, start_offset_seconds, loop_enabled,
-                 fade_in_seconds, fade_out_seconds, loop_smoothing_enabled, loop_crossfade_seconds, trim_start_seconds,
-                 trim_end_seconds, random_start_enabled, random_volume_min_db, random_volume_max_db, pan, effect_config,
-                 sort_order, is_muted, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 fade_in_seconds, fade_out_seconds, playback_mode, event_count, event_min_gap_seconds,
+                 event_start_after_seconds, event_end_before_seconds, loop_smoothing_enabled, loop_crossfade_seconds,
+                 trim_start_seconds, trim_end_seconds, random_start_enabled, random_volume_min_db, random_volume_max_db,
+                 pan, effect_config, sort_order, is_muted, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     make_id(),
@@ -543,6 +560,11 @@ def duplicate_project(project_id: str) -> dict[str, Any]:
                     layer["loop_enabled"],
                     layer["fade_in_seconds"],
                     layer["fade_out_seconds"],
+                    layer.get("playback_mode", "continuous"),
+                    layer.get("event_count", 3),
+                    layer.get("event_min_gap_seconds", 300),
+                    layer.get("event_start_after_seconds", 0),
+                    layer.get("event_end_before_seconds", 0),
                     layer.get("loop_smoothing_enabled", 1),
                     layer.get("loop_crossfade_seconds", 2),
                     layer.get("trim_start_seconds", 0),
@@ -658,10 +680,11 @@ def create_audio_layer(project_id: str, payload: AudioLayerCreate) -> dict[str, 
             """
             INSERT INTO audio_layers
             (id, project_id, asset_id, layer_type, name, volume_db, start_offset_seconds, loop_enabled, fade_in_seconds,
-             fade_out_seconds, loop_smoothing_enabled, loop_crossfade_seconds, trim_start_seconds, trim_end_seconds,
-             random_start_enabled, random_volume_min_db, random_volume_max_db, pan, effect_config, sort_order, is_muted,
-             created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+             fade_out_seconds, playback_mode, event_count, event_min_gap_seconds, event_start_after_seconds,
+             event_end_before_seconds, loop_smoothing_enabled, loop_crossfade_seconds, trim_start_seconds,
+             trim_end_seconds, random_start_enabled, random_volume_min_db, random_volume_max_db, pan, effect_config,
+             sort_order, is_muted, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
             (
                 layer_id,
@@ -674,6 +697,11 @@ def create_audio_layer(project_id: str, payload: AudioLayerCreate) -> dict[str, 
                 int(payload.loop_enabled),
                 payload.fade_in_seconds,
                 payload.fade_out_seconds,
+                payload.playback_mode,
+                payload.event_count,
+                payload.event_min_gap_seconds,
+                payload.event_start_after_seconds,
+                payload.event_end_before_seconds,
                 int(payload.loop_smoothing_enabled),
                 payload.loop_crossfade_seconds,
                 payload.trim_start_seconds,
@@ -756,6 +784,65 @@ def clamp_float(value: Any, default: float, minimum: float = 0, maximum: float |
     return number
 
 
+def event_start_times(project: dict[str, Any], layer: dict[str, Any], duration: int, event_duration: float) -> list[float]:
+    requested_count = max(1, int(layer.get("event_count") or 1))
+    min_gap = clamp_float(layer.get("event_min_gap_seconds"), 0)
+    active_start = clamp_float(layer.get("event_start_after_seconds"), 0, 0, duration)
+    active_end = duration - clamp_float(layer.get("event_end_before_seconds"), 0, 0, duration)
+    latest_start = max(active_start, active_end - max(0, event_duration))
+    span = max(0, latest_start - active_start)
+    if span <= 0:
+        return [active_start]
+    if min_gap > 0:
+        requested_count = min(requested_count, int(span // min_gap) + 1)
+    seed = f"{project['id']}:{layer['id']}:{duration}:{requested_count}:{min_gap}:{active_start}:{active_end}"
+    rng = random.Random(seed)
+    if requested_count == 1:
+        return [rng.uniform(active_start, latest_start)]
+    slot_size = span / requested_count
+    starts = []
+    for idx in range(requested_count):
+        slot_start = active_start + idx * slot_size
+        slot_end = min(latest_start, slot_start + slot_size)
+        starts.append(rng.uniform(slot_start, slot_end))
+    return sorted(starts)
+
+
+def timestamp_text(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    secs = total % 60
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def sparse_event_filter(project: dict[str, Any], layer: dict[str, Any], input_index: int, duration: int, label: str, log_file: Path | None) -> str:
+    trim_start = clamp_float(layer.get("trim_start_seconds"), 0)
+    trim_end = clamp_float(layer.get("trim_end_seconds"), 0)
+    asset_duration = clamp_float(layer.get("asset_duration_seconds"), 0)
+    effective_duration = max(0.1, asset_duration - trim_start - trim_end)
+    trim_end_part = f":end={asset_duration - trim_end}" if trim_end and asset_duration > trim_end else ""
+    starts = event_start_times(project, layer, duration, effective_duration)
+    append_log(log_file, f"{layer['name']} sparse events: {', '.join(timestamp_text(start) for start in starts)}")
+    base_filter = (
+        f"atrim=start={trim_start}{trim_end_part},asetpts=PTS-STARTPTS,"
+        f"aformat=sample_fmts=fltp:sample_rates={SEAMLESS_LOOP_SAMPLE_RATE}:channel_layouts=stereo"
+    )
+    if len(starts) == 1:
+        delay_ms = int(starts[0] * 1000)
+        return f"[{input_index}:a]{base_filter},adelay={delay_ms}:all=1[{label}src]"
+    split_labels = "".join(f"[{label}eventraw{idx}]" for idx in range(len(starts)))
+    parts = [f"[{input_index}:a]{base_filter},asplit={len(starts)}{split_labels}"]
+    mix_labels = []
+    for idx, start in enumerate(starts):
+        event_label = f"{label}event{idx}"
+        delay_ms = int(start * 1000)
+        parts.append(f"[{label}eventraw{idx}]adelay={delay_ms}:all=1[{event_label}]")
+        mix_labels.append(f"[{event_label}]")
+    parts.append(f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0[{label}src]")
+    return ";".join(parts)
+
+
 def layer_source_filter(layer: dict[str, Any], input_index: int, duration: int, label: str) -> str:
     trim_start = clamp_float(layer.get("trim_start_seconds"), 0)
     trim_end = clamp_float(layer.get("trim_end_seconds"), 0)
@@ -811,11 +898,16 @@ def build_mix(project: dict[str, Any], output_path: Path, duration: int, log_fil
         else:
             if not layer.get("file_path"):
                 raise RuntimeError(f"Layer '{layer['name']}' is missing an asset.")
-            if layer.get("loop_enabled", 1):
+            playback_mode = layer.get("playback_mode", "continuous")
+            if playback_mode == "sparse":
+                args.extend(["-i", layer["file_path"]])
+                filters.append(sparse_event_filter(project, layer, input_index, duration, label, log_file))
+            elif layer.get("loop_enabled", 1):
                 args.extend(["-stream_loop", "-1", "-i", layer["file_path"]])
+                filters.append(layer_source_filter(layer, input_index, duration, label))
             else:
                 args.extend(["-i", layer["file_path"]])
-            filters.append(layer_source_filter(layer, input_index, duration, label))
+                filters.append(layer_source_filter(layer, input_index, duration, label))
         filters.append(
             f"[{label}src]"
             f"adelay={int(float(layer['start_offset_seconds'] or 0) * 1000)}:all=1,"

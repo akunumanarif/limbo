@@ -215,6 +215,11 @@ const drawEditorTab = async () => {
                             <label>Name<input data-layer-field="${layer.id}:name" value="${escapeHtml(layer.name)}" /></label>
                             <label>Volume dB<input data-layer-field="${layer.id}:volume_db" type="number" step="0.5" value="${layer.volume_db}" /></label>
                             <label>Offset seconds<input data-layer-field="${layer.id}:start_offset_seconds" type="number" step="1" value="${layer.start_offset_seconds}" /></label>
+                            <label>Playback<select data-layer-field="${layer.id}:playback_mode"><option value="continuous" ${layer.playback_mode === "sparse" ? "" : "selected"}>Continuous loop</option><option value="sparse" ${layer.playback_mode === "sparse" ? "selected" : ""}>Sparse events</option></select></label>
+                            <label style="display:${layer.playback_mode === "sparse" ? "block" : "none"}">Event count<input data-layer-field="${layer.id}:event_count" type="number" min="0" max="100" step="1" value="${layer.event_count ?? 3}" /></label>
+                            <label style="display:${layer.playback_mode === "sparse" ? "block" : "none"}">Min event gap<input data-layer-field="${layer.id}:event_min_gap_seconds" type="number" min="0" step="30" value="${layer.event_min_gap_seconds ?? 300}" /></label>
+                            <label style="display:${layer.playback_mode === "sparse" ? "block" : "none"}">Events start after<input data-layer-field="${layer.id}:event_start_after_seconds" type="number" min="0" step="30" value="${layer.event_start_after_seconds ?? 0}" /></label>
+                            <label style="display:${layer.playback_mode === "sparse" ? "block" : "none"}">Events end before<input data-layer-field="${layer.id}:event_end_before_seconds" type="number" min="0" step="30" value="${layer.event_end_before_seconds ?? 0}" /></label>
                             <label>Fade in<input data-layer-field="${layer.id}:fade_in_seconds" type="number" step="1" value="${layer.fade_in_seconds}" /></label>
                             <label>Fade out<input data-layer-field="${layer.id}:fade_out_seconds" type="number" step="1" value="${layer.fade_out_seconds}" /></label>
                             <label>Loop smoothing<select data-layer-field="${layer.id}:loop_smoothing_enabled"><option value="true" ${layer.loop_smoothing_enabled ? "selected" : ""}>Yes</option><option value="false" ${layer.loop_smoothing_enabled ? "" : "selected"}>No</option></select></label>
@@ -463,12 +468,24 @@ const addLayerForm = async () => {
     <label>Asset<select id="layer-asset">${audioAssets.map((asset) => `<option value="${asset.id}">${escapeHtml(asset.original_file_name)}</option>`)}</select></label>
     <label>Name<input id="layer-name" value="Rain layer" /></label>
     <label>Volume dB<input id="layer-volume" type="number" step="0.5" value="-6" /></label>
+    <label>Playback<select id="layer-playback"><option value="continuous">Continuous loop</option><option value="sparse">Sparse events</option></select></label>
+    <label data-event-setting style="display:none">Event count<input id="layer-event-count" type="number" min="0" max="100" step="1" value="3" /></label>
+    <label data-event-setting style="display:none">Min event gap<input id="layer-event-gap" type="number" min="0" step="30" value="300" /></label>
+    <label data-event-setting style="display:none">Events start after<input id="layer-event-start" type="number" min="0" step="30" value="0" /></label>
+    <label data-event-setting style="display:none">Events end before<input id="layer-event-end" type="number" min="0" step="30" value="0" /></label>
     <label>Loop smoothing<select id="layer-smoothing"><option value="true">Yes</option><option value="false">No</option></select></label>
     <label>Overlap seconds<input id="layer-crossfade" type="number" min="0" max="30" step="0.5" value="2" /></label>
     <label>Trim start<input id="layer-trim-start" type="number" min="0" step="0.1" value="0" /></label>
     <label>Trim end<input id="layer-trim-end" type="number" min="0" step="0.1" value="0" /></label>
     <div class="row" style="margin-top:14px"><button class="btn" data-action="create-layer">Add</button></div>
   `);
+};
+
+const toggleNewLayerEventSettings = () => {
+  const sparse = document.querySelector("#layer-playback")?.value === "sparse";
+  document.querySelectorAll("[data-event-setting]").forEach((label) => {
+    label.style.display = sparse ? "block" : "none";
+  });
 };
 
 const startPolling = (jobId) => {
@@ -550,6 +567,11 @@ document.addEventListener("click", async (event) => {
           layer_type: "uploaded_sample",
           name: document.querySelector("#layer-name").value,
           volume_db: Number(document.querySelector("#layer-volume").value),
+          playback_mode: document.querySelector("#layer-playback").value,
+          event_count: Number(document.querySelector("#layer-event-count").value),
+          event_min_gap_seconds: Number(document.querySelector("#layer-event-gap").value),
+          event_start_after_seconds: Number(document.querySelector("#layer-event-start").value),
+          event_end_before_seconds: Number(document.querySelector("#layer-event-end").value),
           loop_smoothing_enabled: document.querySelector("#layer-smoothing").value === "true",
           loop_crossfade_seconds: Number(document.querySelector("#layer-crossfade").value),
           trim_start_seconds: Number(document.querySelector("#layer-trim-start").value),
@@ -617,10 +639,14 @@ document.addEventListener("change", async (event) => {
     document.querySelector("#visual-asset").value = "";
     return;
   }
+  if (target.id === "layer-playback") {
+    toggleNewLayerEventSettings();
+    return;
+  }
   if (!target.dataset.layerField) return;
   const [id, field] = target.dataset.layerField.split(":");
   const value = target.value;
-  const numeric = ["volume_db", "start_offset_seconds", "fade_in_seconds", "fade_out_seconds", "loop_crossfade_seconds", "trim_start_seconds", "trim_end_seconds"];
+  const numeric = ["volume_db", "start_offset_seconds", "fade_in_seconds", "fade_out_seconds", "loop_crossfade_seconds", "trim_start_seconds", "trim_end_seconds", "event_count", "event_min_gap_seconds", "event_start_after_seconds", "event_end_before_seconds"];
   const boolean = ["is_muted", "loop_smoothing_enabled"];
   await api(`/api/audio-layers/${id}`, {
     method: "PATCH",
