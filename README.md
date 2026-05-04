@@ -48,6 +48,8 @@ $env:YOUTUBE_TOKEN_FILE="./secrets/youtube_token.json"
 .\.venv\Scripts\python .\scripts\youtube_auth.py
 ```
 
+In Docker/VPS, keep the client secret in `secrets/` and put the token at `data/youtube_token.json`. The token file must be writable because OAuth refresh can update it after uploads.
+
 Then set:
 
 ```env

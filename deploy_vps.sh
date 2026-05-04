@@ -37,7 +37,7 @@ updates = {
     "STORAGE_DIR": "/app/storage",
     "PUBLIC_BASE_URL": "https://$DOMAIN",
     "YOUTUBE_CLIENT_SECRETS_FILE": "/app/secrets/youtube_client_secret.json",
-    "YOUTUBE_TOKEN_FILE": "/app/secrets/youtube_token.json",
+    "YOUTUBE_TOKEN_FILE": "/app/data/youtube_token.json",
     "YOUTUBE_UPLOAD_PRIVACY_STATUS": "private",
     "YOUTUBE_UPLOAD_RETRY_INTERVAL_MINUTES": "15",
     "OUTPUT_RETENTION_MINUTES": "60",
@@ -102,4 +102,4 @@ if [ "${ENABLE_SSL:-0}" = "1" ]; then
 fi
 
 echo "Done. App should be reachable at http://$DOMAIN or https://$DOMAIN after SSL."
-echo "Place youtube_client_secret.json in $PROJECT_DIR/secrets and generate youtube_token.json before enabling uploads."
+echo "Place youtube_client_secret.json in $PROJECT_DIR/secrets and generate youtube_token.json at $PROJECT_DIR/data/youtube_token.json before enabling uploads."
